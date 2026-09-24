@@ -1,0 +1,18 @@
+date,host,volume,drives,test,write_GiBs,read_GiBs,IOPS,notes
+2026-09-23,node9901,/data1,1x CD8 1.6TB,1 MiB O_DIRECT write qd8 x32,3.33,,,
+2026-09-23,node9901,/data1,1x CD8 1.6TB,1 MiB O_DIRECT read qd8 x32,,6.37,,
+2026-09-23,node9901,/data2,2x RAID-0,1 MiB O_DIRECT write qd8 x32,6.66,,,
+2026-09-23,node9901,/data1,2x RAID-0,1 MiB O_DIRECT write qd8 x32,6.62,,,
+2026-09-23,node9901,/data2,2x RAID-0,1 MiB buffered write x32,4.17,,,why small files write their aligned bulk O_DIRECT
+2026-09-23,node9901,/data1,2x RAID-0,1 MiB O_DIRECT read qd8 x32,,10.30,,
+2026-09-23,node9901,/data2,2x RAID-0,1 MiB O_DIRECT read qd8 x32,,10.33,,
+2026-09-23,node9901,/data1+/data2,2x RAID-0,read /data1 + write /data2 simultaneously (16+16 jobs),6.63,11.3,,volumes do not interfere
+2026-09-23,node9901,/data2,2x RAID-0,128 KiB O_DIRECT psync x32,6.54,,53543,mirrors ecopy small-file bulk writes
+2026-09-23,node9901,/data2,2x RAID-0,128 KiB O_DIRECT psync x64,6.62,,54198,flat vs thread count
+2026-09-23,node9901,/data2,2x RAID-0,128 KiB O_DIRECT psync x128,6.57,,53801,flat vs thread count
+2026-09-23,node9901,/data2,2x RAID-0,128 KiB file per write (create+write+close) x32,6.34,,51926,
+2026-09-23,node9901,/data2,2x RAID-0,1 MiB O_DIRECT psync x32,6.44,,6589,
+2026-09-24,node9901,/data2,4x RAID-0,1 MiB O_DIRECT write qd8 x32,13.27,,,
+2026-09-24,node9901,/data2,4x RAID-0,1 MiB O_DIRECT write qd8 x64,13.39,,,
+2026-09-24,node9901,/data2,4x RAID-0,1 MiB O_DIRECT write psync x32,13.03,,,ecopy-like
+2026-09-24,node9901,/data2,4x RAID-0,1 MiB O_DIRECT read qd8 x32,,21.70,,

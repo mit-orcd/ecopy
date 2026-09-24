@@ -1,0 +1,9 @@
+date,host,src_volume,dst_volume,workload,fio_write_GiBs,fio_read_GiBs,ecopy_time_s,ecopy_GiBs,ecopy_files_per_s,pct_of_ceiling,limited_by,notes
+2026-09-23,node9901,1x CD8,1x CD8,"imagenet (1.33M files, 143 GiB)",3.33,6.37,44.0,3.25,30000,98,/data2 write,
+2026-09-23,node9901,1x CD8,1x CD8,001 (16 x 100 GiB),3.33,6.37,,3.33,,100,/data2 write,
+2026-09-23,node9901,2x RAID-0,2x RAID-0,"imagenet (1.33M files, 143 GiB)",6.66,10.30,24.6,5.80,54000,87,/data2 write + per-file metadata,"64 small workers: 24.2 s (no gain)"
+2026-09-23,node9901,2x RAID-0,2x RAID-0,001 (16 x 100 GiB),6.66,10.30,243.5,6.57,,99,/data2 write,
+2026-09-24,node9901,2x RAID-0,4x RAID-0,001 (16 x 100 GiB),13.27,21.70,152.9,10.47,,100,/data1 read (10.30 GiB/s),fio columns are /data2; limiting read ceiling is /data1 at 10.30
+2026-09-23,node9901,NFS 001,2x RAID-0,"imagenet (1.33M files, 143 GiB)",6.66,,43.8,3.27,30000,,NFS source read rate,unchanged with 2x faster target
+2026-09-23,node9901,2x RAID-0,NFS 006,"imagenet (1.33M files, 143 GiB)",,10.30,118.5,,11200,,"NFS server RPC rate (open, write, set-times, close)","161.6 s before SETATTR fix (17261f3)"
+2026-09-23,node9901,NFS 001,NFS 006,"imagenet (1.33M files, 143 GiB)",,,128.0,,10400,,NFS server RPC rate,"162.8 s before SETATTR fix (17261f3)"
