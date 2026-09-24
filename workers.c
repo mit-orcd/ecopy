@@ -166,6 +166,16 @@ static off_t g_large_threshold = 0;
  * write per file costs more than the page-cache copy. 0 disables.
  */
 static off_t g_small_write_direct_min = -1;
+/*
+ * Small files at least this large are read O_DIRECT in one go (length rounded
+ * up to ALIGNMENT; the read returns short at EOF) when we read the data
+ * ourselves on a local block filesystem. A buffered read of a ~100 KiB file
+ * allocates ~27 page-cache pages, charges them, waits for readahead, copies
+ * them out and then DONTNEEDs them away: 443 us per read and ~40% of CPU
+ * (fadvise + filemap + copy_user) on the imagenet profile, 87% of worker time
+ * spent in read() while the drive was at 65% of its ceiling. 0 disables.
+ */
+static off_t g_small_read_direct_min = -1;
 static int g_max_queued_files = 0;
 static int g_small_worker_limit = 0;
 static off_t g_ssh_putfile_max = 0;   /* max size streamed as one PUTFILE frame */
@@ -443,6 +453,11 @@ static void init_runtime_config(void)
         int kib = env_int_or_default("DIRECT_COPY_SMALL_WRITE_DIRECT_MIN_KB",
                                      64, 0, 1024 * 1024);
         g_small_write_direct_min = (off_t)kib * 1024;
+    }
+    {
+        int kib = env_int_or_default("DIRECT_COPY_SMALL_READ_DIRECT_MIN_KB",
+                                     64, 0, 1024 * 1024);
+        g_small_read_direct_min = (off_t)kib * 1024;
     }
 
     {
@@ -1678,7 +1693,7 @@ out:
  * bulk, then the partial last block), so page-cache coherency is not an
  * issue.
  */
-static int fd_set_direct_write(int fd, int on)
+static int fd_set_direct(int fd, int on)
 {
 #ifdef __linux__
     int fl = fcntl(fd, F_GETFL);
@@ -1701,9 +1716,9 @@ static int fd_set_direct_write(int fd, int on)
  * target, while 1.4x faster on a local NVMe. Probe the destination
  * directory's filesystem once per dir_handle and allowlist local types.
  */
-static int dst_fs_direct_ok(dir_handle_t *dir)
+static int fs_direct_ok(int fd, _Atomic int *cache)
 {
-    int v = atomic_load_explicit(&dir->dst_direct_ok, memory_order_relaxed);
+    int v = atomic_load_explicit(cache, memory_order_relaxed);
     if (v != 0) {
         return v > 0;
     }
@@ -1711,7 +1726,7 @@ static int dst_fs_direct_ok(dir_handle_t *dir)
     {
         struct statfs sf;
         v = -1;
-        if (fstatfs(dir->dst_fd, &sf) == 0) {
+        if (fstatfs(fd, &sf) == 0) {
             switch ((unsigned long)sf.f_type) {
             case 0x58465342UL: /* XFS */
             case 0xEF53UL:     /* ext2/3/4 */
@@ -1725,10 +1740,21 @@ static int dst_fs_direct_ok(dir_handle_t *dir)
         }
     }
 #else
+    (void)fd;
     v = -1;
 #endif
-    atomic_store_explicit(&dir->dst_direct_ok, v, memory_order_relaxed);
+    atomic_store_explicit(cache, v, memory_order_relaxed);
     return v > 0;
+}
+
+static int dst_fs_direct_ok(dir_handle_t *dir)
+{
+    return fs_direct_ok(dir->dst_fd, &dir->dst_direct_ok);
+}
+
+static int src_fs_direct_ok(dir_handle_t *dir)
+{
+    return fs_direct_ok(dir->src_fd, &dir->src_direct_ok);
 }
 
 /* Small buffered destination, copy_file_range unusable: write the aligned
@@ -1737,6 +1763,24 @@ static int small_bulk_wants_direct(dir_handle_t *dir, off_t bulk_end)
 {
     return g_small_write_direct_min > 0 && bulk_end >= g_small_write_direct_min &&
            write_direct_io_enabled() && dst_fs_direct_ok(dir);
+}
+
+/* Small buffered source we are going to read() ourselves: read it O_DIRECT
+ * on a local block filesystem (NFS direct reads are synchronous RPCs with no
+ * readahead, so those stay buffered). */
+static int small_read_wants_direct(dir_handle_t *dir, off_t size)
+{
+    return g_small_read_direct_min > 0 && size >= g_small_read_direct_min &&
+           read_direct_io_enabled() && src_fs_direct_ok(dir);
+}
+
+/* Round a read length up to ALIGNMENT for O_DIRECT; the kernel returns short
+ * at EOF, so the request may extend past the end of the file. */
+static size_t direct_read_len(off_t remain, off_t chunk)
+{
+    off_t want = (remain >= chunk) ? chunk : remain;
+    off_t req = ((want + ALIGNMENT - 1) / ALIGNMENT) * ALIGNMENT;
+    return (size_t)(req > chunk ? chunk : req);
 }
 
 static int copy_file_serial_small(file_task_t *task, uint64_t *payload_bytes)
@@ -1755,6 +1799,7 @@ static int copy_file_serial_small(file_task_t *task, uint64_t *payload_bytes)
     int rc = -1;
     int target_created = 0;
     int bulk_direct = 0;    /* destination bulk written O_DIRECT on a buffered fd */
+    int read_direct = 0;    /* source read O_DIRECT (whole file) on a buffered fd */
     int inplace = copy_policy_small_inplace();
     const char *write_name;
     char tmp_name[PATH_MAX] = "";
@@ -1846,9 +1891,22 @@ static int copy_file_serial_small(file_task_t *task, uint64_t *payload_bytes)
      */
     copy_end = (!in_direct && !out_direct && copy_range_available) ? size : bulk_end;
 
-    if (!in_direct && !out_direct && !copy_range_available &&
-        small_bulk_wants_direct(task->dir, bulk_end) && fd_set_direct_write(fd_out, 1) == 0) {
-        bulk_direct = 1;
+    /*
+     * Reading the data ourselves on a buffered pair: the aligned bulk goes to
+     * the device O_DIRECT when the destination allows it, and on a local
+     * source the whole file is read O_DIRECT too (read_direct). The direct
+     * read covers the tail as well (request rounded up to ALIGNMENT, short
+     * at EOF), so copy_end becomes size and the tail bytes of the last chunk
+     * are written buffered after O_DIRECT is switched off on fd_out.
+     */
+    if (!in_direct && !out_direct && !copy_range_available) {
+        if (small_bulk_wants_direct(task->dir, bulk_end) && fd_set_direct(fd_out, 1) == 0) {
+            bulk_direct = 1;
+        }
+        if (small_read_wants_direct(task->dir, size) && fd_set_direct(fd_in, 1) == 0) {
+            read_direct = 1;
+            copy_end = size;
+        }
     }
 
     while (pos < copy_end) {
@@ -1869,15 +1927,22 @@ static int copy_file_serial_small(file_task_t *task, uint64_t *payload_bytes)
             }
             stats_record_copy_file_range_fallback();
             copy_range_available = 0;
-            advise_source_streaming(fd_in); /* now we read it ourselves */
             /* Cross-device: nothing has been written yet, so the aligned
-             * bulk can still go O_DIRECT straight to the device. */
+             * bulk can still go O_DIRECT straight to the device, and the
+             * source can still be read O_DIRECT from the start. */
             if (pos == 0 && small_bulk_wants_direct(task->dir, bulk_end) &&
-                fd_set_direct_write(fd_out, 1) == 0) {
+                fd_set_direct(fd_out, 1) == 0) {
                 bulk_direct = 1;
             }
-            /* Back to the aligned bulk; the tail copy below takes the rest. */
-            copy_end = bulk_end;
+            if (pos == 0 && small_read_wants_direct(task->dir, size) &&
+                fd_set_direct(fd_in, 1) == 0) {
+                read_direct = 1;
+            } else {
+                advise_source_streaming(fd_in); /* now we read it ourselves, buffered */
+            }
+            /* Back to the aligned bulk (or the whole file when reading
+             * direct); the tail copy below takes whatever is left. */
+            copy_end = read_direct ? size : bulk_end;
             remain = copy_end - pos;
             if (remain <= 0) {
                 break;
@@ -1887,12 +1952,27 @@ static int copy_file_serial_small(file_task_t *task, uint64_t *payload_bytes)
         }
 
         {
+            /* O_DIRECT needs an ALIGNMENT-multiple request; the kernel
+             * returns exactly the bytes to EOF when it extends past it. */
+            size_t req = read_direct ? direct_read_len(remain, g_chunk_size) : len;
             int r_timed = io_should_sample();
             uint64_t read_start_ns = r_timed ? monotonic_ns() : 0;
-            ssize_t r = read_nocancel(fd_in, buf, len);
+            ssize_t r = read_nocancel(fd_in, buf, req);
             stats_record_read_op();
             if (r_timed) {
                 stats_record_read_time((monotonic_ns() - read_start_ns) * IO_SAMPLE_PERIOD);
+            }
+            if (r < 0 && read_direct && errno == EINVAL && pos == 0) {
+                /* Filesystem refused the direct read: fall back to buffered
+                 * for this file before anything has been consumed. */
+                if (fd_set_direct(fd_in, 0) != 0) {
+                    perror("fcntl(O_DIRECT off)");
+                    goto out;
+                }
+                read_direct = 0;
+                copy_end = bulk_end;
+                advise_source_streaming(fd_in);
+                continue;
             }
             if (r < 0) {
                 perror("read");
@@ -1907,9 +1987,30 @@ static int copy_file_serial_small(file_task_t *task, uint64_t *payload_bytes)
         {
             size_t done = 0;
             while (done < len) {
-                int w_timed = io_should_sample();
-                uint64_t write_start_ns = w_timed ? monotonic_ns() : 0;
-                ssize_t w = write_nocancel(fd_out, (char *)buf + done, len - done);
+                size_t want = len - done;
+                int w_timed;
+                uint64_t write_start_ns;
+                ssize_t w;
+
+                /* Direct bulk write must stop at the aligned boundary; the
+                 * unaligned tail of the last chunk goes buffered. */
+                if (bulk_direct) {
+                    off_t aligned_left = bulk_end - (pos + (off_t)done);
+                    if (aligned_left <= 0) {
+                        if (fd_set_direct(fd_out, 0) != 0) {
+                            perror("fcntl(O_DIRECT off)");
+                            goto out;
+                        }
+                        bulk_direct = 0;
+                        stats_record_small_bulk_direct();
+                    } else if ((off_t)want > aligned_left) {
+                        want = (size_t)aligned_left;
+                    }
+                }
+
+                w_timed = io_should_sample();
+                write_start_ns = w_timed ? monotonic_ns() : 0;
+                w = write_nocancel(fd_out, (char *)buf + done, want);
                 stats_record_write_op();
                 if (w_timed) {
                     stats_record_write_time((monotonic_ns() - write_start_ns) * IO_SAMPLE_PERIOD);
@@ -1922,7 +2023,7 @@ static int copy_file_serial_small(file_task_t *task, uint64_t *payload_bytes)
             }
         }
 
-        if (!in_direct) {
+        if (!in_direct && !read_direct) {
             fadvise_batch_add(&fadv, fd_in, pos, (off_t)len);
         }
         pos += this_len_off;
@@ -1933,11 +2034,18 @@ static int copy_file_serial_small(file_task_t *task, uint64_t *payload_bytes)
 
     if (!in_direct && !out_direct) {
         if (bulk_direct) {
-            if (fd_set_direct_write(fd_out, 0) != 0) {
+            /* Whole bulk written direct and no tail chunk switched it off. */
+            if (fd_set_direct(fd_out, 0) != 0) {
                 perror("fcntl(O_DIRECT off)");
                 goto out;
             }
             stats_record_small_bulk_direct();
+        }
+        if (read_direct) {
+            /* Tail already covered by the direct read (pos == size), so the
+             * buffered tail copy below is a no-op. fd_in is only closed from
+             * here on; no need to clear O_DIRECT. */
+            stats_record_small_read_direct();
         }
         /* pos == size when copy_file_range covered the whole file: no-op. */
         if (copy_tail_buffered_fds(fd_in, fd_out, pos, size, 1) != 0) {

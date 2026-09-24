@@ -66,9 +66,9 @@ that matters.
 ## What to expect
 
 The defaults work for both large and small files without tuning. Large files stream with O_DIRECT through a
-reader/writer pipeline. Small files are read buffered and their 4 KiB-aligned bulk is written O_DIRECT (on local
-XFS/ext4/btrfs/f2fs; NFS targets stay buffered). On the same XFS filesystem with reflink, files are cloned instead
-of copied.
+reader/writer pipeline. Small files on local XFS/ext4/btrfs/f2fs are read O_DIRECT in one request and their
+4 KiB-aligned bulk is written O_DIRECT, so they never pass through the page cache; NFS ends stay buffered. On the
+same XFS filesystem with reflink, files are cloned instead of copied.
 
 Measured on one host with NVMe RAID-0 on both ends (ceilings from `fio`):
 
@@ -84,8 +84,8 @@ Measured on one host with NVMe RAID-0 on both ends (ceilings from `fio`):
 # Slow ssh link? More connections (still one login).
 DIRECT_COPY_SSH_CONNECTIONS=8 ecopy /src ssh://host/dst
 
-# Small files landing on a filesystem that handles O_DIRECT badly: write them buffered.
-DIRECT_COPY_SMALL_WRITE_DIRECT_MIN_KB=0 ecopy /src /dst
+# Small files on a filesystem that handles O_DIRECT badly: go back to buffered reads / writes.
+DIRECT_COPY_SMALL_READ_DIRECT_MIN_KB=0 DIRECT_COPY_SMALL_WRITE_DIRECT_MIN_KB=0 ecopy /src /dst
 
 # Everything buffered (old behaviour, for comparison).
 DIRECT_COPY_DISABLE_DIRECT_IO=1 ecopy /src /dst
@@ -97,6 +97,7 @@ Other common knobs (set as environment variables):
 | --- | --- | --- |
 | `DIRECT_COPY_MAX_WORKERS` | 256 | Total worker threads |
 | `DIRECT_COPY_SMALL_MAX_WORKERS` | 32 | Small files copied at once |
+| `DIRECT_COPY_SMALL_READ_DIRECT_MIN_KB` | 64 | Small files at least this big are read O_DIRECT on local filesystems (0 = never) |
 | `DIRECT_COPY_SMALL_WRITE_DIRECT_MIN_KB` | 64 | Small files at least this big write their aligned bulk O_DIRECT (0 = never) |
 | `DIRECT_COPY_LARGE_WORKERS` | 6 | Large files copied at once |
 | `DIRECT_COPY_LARGE_THRESHOLD_MB` | 10 | What counts as "large" |

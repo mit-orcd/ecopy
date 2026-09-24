@@ -29,6 +29,8 @@ typedef struct dir_handle {
     /* Destination filesystem takes O_DIRECT small-file bulk writes well
      * (local block fs): 0 unknown, 1 yes, -1 no. Probed lazily by workers. */
     _Atomic int dst_direct_ok;
+    /* Same for O_DIRECT small-file reads from the source filesystem. */
+    _Atomic int src_direct_ok;
 } dir_handle_t;
 
 typedef struct {
@@ -48,6 +50,7 @@ typedef struct {
     uint64_t copy_file_range_bytes;
     uint64_t copy_file_range_fallbacks;
     uint64_t small_bulk_direct;   /* small files whose aligned bulk was written O_DIRECT */
+    uint64_t small_read_direct;   /* small files read O_DIRECT in full (no page cache) */
     uint64_t planned_copy_bytes;
     uint64_t read_direct_opens;
     uint64_t read_buffered_opens;
