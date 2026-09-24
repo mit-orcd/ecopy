@@ -1,0 +1,7 @@
+date,host,volume,device,drives,bs,seq_write_MiBs,seq_read_MiBs,rand_write_MiBs,rand_read_MiBs,seq_write_IOPS,seq_read_IOPS,rand_write_IOPS,rand_read_IOPS,notes
+2026-09-24,node9901,/data1,/dev/xi_dev00,2x NVMe RAID-0 (xiraid),1M,6667,10594,6561,10451,6651,10578,6546,10435,
+2026-09-24,node9901,/data1,/dev/xi_dev00,2x NVMe RAID-0 (xiraid),128k,6809,10613,6727,10442,54459,84890,53804,83524,
+2026-09-24,node9901,/data1,/dev/xi_dev00,2x NVMe RAID-0 (xiraid),4k,6656,8012,6238,7646,1703803,2051099,1596864,1957346,4k is IOPS/host bound not bandwidth bound
+2026-09-24,node9901,/data2,/dev/xi_dev01,4x NVMe RAID-0 (xiraid),1M,13114,20980,13420,20876,13098,20964,13404,20860,
+2026-09-24,node9901,/data2,/dev/xi_dev01,4x NVMe RAID-0 (xiraid),128k,13238,20956,13288,20872,105885,167631,106285,166962,
+2026-09-24,node9901,/data2,/dev/xi_dev01,4x NVMe RAID-0 (xiraid),4k,10456,9053,8913,8576,2676837,2317532,2281801,2195499,4k read caps ~9 GiB/s on both volumes regardless of drive count
